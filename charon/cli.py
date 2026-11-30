@@ -45,6 +45,7 @@ from charon.gather import (
     detect_ats,
     gather_employer,
     gather_registry,
+    blocked_employers_in,
     list_employers,
     load_registry,
 )
@@ -1829,6 +1830,13 @@ def gather_cmd(
                 console.print(f"    [info]{entry.get('slug', '?'):<24}[/info] {entry.get('name', '?'):<28} {tag}")
         total = sum(len(v) for v in registry.values() if isinstance(v, list))
         console.print(f"\n  [dim]{total} total employers across {len(registry)} ATS platforms[/dim]")
+        blocked_pairs = blocked_employers_in(registry)
+        if blocked_pairs:
+            names = ", ".join(e.get("name", e.get("slug", "?")) for _, e in blocked_pairs)
+            console.print(
+                f"  [dim]{len(blocked_pairs)} skipped by the harvest "
+                f"(on your profile's blocked_employers): {names}[/dim]"
+            )
         return
 
     pairs = list_employers(registry, ats=ats)
@@ -1836,6 +1844,16 @@ def gather_cmd(
         pairs = [(a, e) for a, e in pairs if e.get("slug") == slug]
 
     if not pairs:
+        blocked_hit = [
+            e for a, e in blocked_employers_in(registry)
+            if (not slug or e.get("slug") == slug) and (not ats or a == ats)
+        ]
+        if slug and blocked_hit:
+            print_error(
+                f"{blocked_hit[0].get('name', slug)} is on your profile's blocked_employers "
+                "list, so the harvest skips it. Remove it from the profile to gather it."
+            )
+            return
         scope = []
         if ats:
             scope.append(f"ats={ats}")

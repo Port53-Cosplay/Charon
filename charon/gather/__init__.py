@@ -143,11 +143,63 @@ def _merge_auto_registry(
     return registry
 
 
+def blocked_employer_names(profile: dict[str, Any] | None = None) -> frozenset[str]:
+    """Casefolded names from the profile's `blocked_employers` list.
+
+    The cull refuses postings from these employers on sight (see
+    cull._matched_blocked_employer). The harvest applies the same list
+    one stage earlier so a blocked board is never fetched, written, or
+    paid for: on 2026-11-30 four blocked boards were 1,261 of a 3,098-row
+    harvest, all refused by the cull a few minutes later.
+
+    With no `profile` the user's profile is read if it exists. A missing
+    or unreadable profile means no blocking — gather must keep working
+    for a fresh install and never creates a profile as a side effect.
+    """
+    if profile is None:
+        from charon.profile import PROFILE_PATH, load_profile
+
+        if not PROFILE_PATH.exists():
+            return frozenset()
+        try:
+            profile = load_profile()
+        except Exception:  # noqa: BLE001 — a broken profile is the profile command's problem
+            return frozenset()
+    blocked = profile.get("blocked_employers") or []
+    return frozenset(
+        name.strip().casefold() for name in blocked if isinstance(name, str) and name.strip()
+    )
+
+
+def is_blocked_employer(entry: dict[str, Any], blocked: frozenset[str]) -> bool:
+    """True if this registry entry's display name is on the blocked list.
+
+    Same rule as the cull: trimmed, case-insensitive, exact. Falls back
+    to the slug when an entry has no name.
+    """
+    if not blocked:
+        return False
+    name = str(entry.get("name") or entry.get("slug") or "").strip().casefold()
+    return bool(name) and name in blocked
+
+
 def list_employers(
     registry: dict[str, list[dict[str, Any]]],
     ats: str | None = None,
+    *,
+    blocked: frozenset[str] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
-    """Flatten registry into (ats, entry) pairs, optionally filtered."""
+    """Flatten registry into (ats, entry) pairs the harvest will walk.
+
+    Entries whose name is on the profile's `blocked_employers` list are
+    left out. Pass `blocked` explicitly to override the profile lookup
+    (an empty frozenset disables the filter). Every caller that counts
+    or walks employers goes through here, so the progress totals, the
+    CLI listing and the actual fetch loop can't disagree about what a
+    harvest covers.
+    """
+    if blocked is None:
+        blocked = blocked_employer_names()
     pairs: list[tuple[str, dict[str, Any]]] = []
     for ats_name, entries in registry.items():
         if ats and ats_name != ats:
@@ -155,9 +207,28 @@ def list_employers(
         if not isinstance(entries, list):
             continue
         for entry in entries:
-            if isinstance(entry, dict) and entry.get("slug"):
-                pairs.append((ats_name, entry))
+            if not isinstance(entry, dict) or not entry.get("slug"):
+                continue
+            if is_blocked_employer(entry, blocked):
+                continue
+            pairs.append((ats_name, entry))
     return pairs
+
+
+def blocked_employers_in(
+    registry: dict[str, list[dict[str, Any]]],
+    blocked: frozenset[str] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """The (ats, entry) pairs list_employers leaves out — for reporting."""
+    if blocked is None:
+        blocked = blocked_employer_names()
+    return [
+        (ats_name, entry)
+        for ats_name, entries in registry.items()
+        if isinstance(entries, list)
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("slug") and is_blocked_employer(entry, blocked)
+    ]
 
 
 # ── dedupe ───────────────────────────────────────────────────────────
