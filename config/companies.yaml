@@ -100,6 +100,9 @@ gather:
     - { slug: openai,               name: "OpenAI",              tier: tier_3, category: ai_research,               notes: "Low conversion for new entrants. Has a real security team (Preparedness, Trust)." }
     - { slug: perplexity,           name: "Perplexity",          tier: tier_3, category: ai_research,               notes: "AI search / agents — security-adjacent" }
 
+    # Personal picks (not security companies; watched for the odd IT/security role)
+    - { slug: smalls,               name: "Smalls",              tier: tier_2, category: enterprise_it,             notes: "Cat food, remote-first. Added 2026-12-01; board verified live (3 postings, all Remote US)." }
+
   # ─── Workday (per-tenant) ────────────────────────────────────────────────
   workday:
     - slug: schellman
