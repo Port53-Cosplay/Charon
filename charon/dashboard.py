@@ -18,7 +18,12 @@ into the same dispatch table. See ROADMAP §10.
 from __future__ import annotations
 
 import json
+import os
 import socket
+import subprocess
+import sys
+import time
+import uuid
 import threading
 import urllib.parse
 import webbrowser
@@ -1369,6 +1374,7 @@ def _fresh_ferry_state() -> dict[str, Any]:
     return {
         "running": False,
         "phase": "idle",  # idle|gather|cull|enrich|awaiting_judge|judge|done|error
+        "run_id": None,  # ties the status file to this crossing
         "started_at": None,
         "finished_at": None,
         "error": None,
@@ -1436,22 +1442,12 @@ def _pipeline_busy() -> str | None:
 
 
 def _count_judgeable() -> int:
-    """COUNT of what the judge picker (get_unjudged_discoveries,
-    require_enriched=True) will grab — same predicate as the stats
-    'judgeable' figure. The gate price and the gate count both ride on
-    this, so it must not drift from the picker."""
-    from charon.db import HAS_USABLE_TEXT_SQL, PAST_CULL_SQL, get_connection
+    """COUNT of what the judge picker will grab. Lives in charon.crossing so
+    the child process and the dashboard share one predicate; kept here as a
+    name because the gate code (and tests) reach for it."""
+    from charon.crossing import count_judgeable
 
-    conn = get_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT COUNT(*) FROM discoveries WHERE judged_at IS NULL "
-            f"AND {PAST_CULL_SQL} AND {HAS_USABLE_TEXT_SQL}"
-        )
-        return cur.fetchone()[0]
-    finally:
-        conn.close()
+    return count_judgeable()
 
 
 def _measured_judge_seconds() -> tuple[float, float] | None:
@@ -1541,116 +1537,179 @@ def _ferry_fail(msg: str) -> None:
 
 _FERRY_STAGES = ("gather", "cull", "enrich", "judge")
 
+# The crossing (gather -> cull -> enrich) runs as a child process so a
+# memory-cap kill takes the crossing, not the dashboard. See charon.crossing.
+_CROSSING_POLL_SECS = 1.0
+_crossing_proc: Any = None  # Popen-like: poll() -> None | int
 
-def _ferry_worker(start_stage: str = "gather") -> None:
-    """The crossing: gather → cull → enrich, then pause at the judge gate.
 
-    `start_stage` lets a crossing skip the earlier stages — the Awaiting
-    header's stage chips use it ("just cull", "just enrich", "straight to
-    the gate") so working the queue never forces a full harvest.
+def _crossing_status_path() -> Path:
+    from charon.crossing import default_status_path
 
-    Per-row errors inside a stage only bump counters (each batch function
-    isolates them); a stage-level exception runs the ferry aground.
-    The thread ENDS at the pause — nothing sits parked while the user
-    decides whether to pay for judging.
+    return default_status_path()
+
+
+def _spawn_crossing(start_stage: str, status_path: Path, run_id: str) -> Any:
+    """Launch `charon crossing` as its own process. Returns a Popen.
+
+    The child inherits this process's environment, so the API keys the
+    service unit provides reach it without touching the key drop-ins.
+    Its stdout/stderr append to crossing.log beside the status file.
     """
-    from charon.cull import cull_batch
-    from charon.db import get_enrichable_discoveries, get_unculled_discoveries
-    from charon.enrich import enrich_batch
-    from charon.gather import gather_registry, list_employers, load_registry
-    from charon.profile import load_profile
+    from charon.crossing import LOG_FILENAME
 
-    start_idx = _FERRY_STAGES.index(start_stage)
+    cmd = [
+        sys.executable, "-m", "charon.cli", "crossing",
+        "--from", start_stage,
+        "--status-file", str(status_path),
+        "--run-id", run_id,
+    ]
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path = status_path.with_name(LOG_FILENAME)
+    with open(log_path, "ab") as log:
+        log.write(f"\n--- {datetime.now(timezone.utc).isoformat()} crossing from {start_stage} ({run_id})\n".encode())
+        return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+        )
 
-    try:
-        profile = load_profile()
-    except Exception as e:  # noqa: BLE001
-        _ferry_fail(f"profile load failed: {e}")
+
+def _absorb_crossing_status(status_path: Path) -> dict[str, Any] | None:
+    """Copy the child's latest status into _ferry_state. Ignores a file
+    from some other run (stale, or a hand-run `charon crossing`)."""
+    from charon.crossing import read_status
+
+    doc = read_status(status_path)
+    if doc is None:
+        return None
+    with _ferry_lock:
+        if doc.get("run_id") != _ferry_state.get("run_id"):
+            return None
+        for key in ("phase", "error", "judgeable_count"):
+            if key in doc:
+                _ferry_state[key] = doc[key]
+        for stage in ("gather", "cull", "enrich"):
+            if isinstance(doc.get(stage), dict):
+                _ferry_state[stage] = dict(doc[stage])
+    return doc
+
+
+def _finish_crossing(returncode: int | None) -> None:
+    """Settle _ferry_state once the child is gone.
+
+    A child that died mid-stage never writes a terminal phase, so the
+    phase is still a stage name here: that is the memory-cap kill, and the
+    message says so. A clean finish at the gate gets its price estimate.
+    """
+    with _ferry_lock:
+        phase = _ferry_state["phase"]
+        error = _ferry_state["error"]
+    if phase in ("gather", "cull", "enrich") or (returncode not in (0, None) and phase not in ("error",)):
+        if returncode is None:
+            how = "process gone, no exit code"
+        elif returncode in (-9, 137):
+            how = "killed, most likely out of memory"
+        elif returncode < 0:
+            how = f"killed by signal {-returncode}"
+        else:
+            how = f"exit code {returncode}"
+        _ferry_fail(
+            f"The crossing died during {phase} ({how}). Everything it saved is "
+            f"kept; start again from '{phase}' to pick up where it stopped."
+            + (f" Last error: {error}" if error else "")
+        )
         return
-
-    # ── gather ──
-    def on_gather(summary: dict[str, Any]) -> None:
-        with _ferry_lock:
-            g = _ferry_state["gather"]
-            g["completed_employers"] += 1
-            g["total_new"] += int(summary.get("new", 0) or 0)
-            g["total_dupes"] += int(summary.get("dupes", 0) or 0)
-            if summary.get("error"):
-                g["total_errors"] += 1
-
-    if start_idx <= 0:
+    estimates: dict[str, Any] = {}
+    if phase == "awaiting_judge":
         try:
-            registry = load_registry()
-            pairs = list_employers(registry)
-            with _ferry_lock:
-                _ferry_state["gather"]["total_employers"] = len(pairs)
-            gather_registry(on_progress=on_gather)
-        except Exception as e:  # noqa: BLE001
-            _ferry_fail(f"gather: {type(e).__name__}: {e}")
-            return
-
-    # ── cull ──
-    def on_cull(row: dict, outcome: str | None, error: Exception | None) -> None:
-        with _ferry_lock:
-            c = _ferry_state["cull"]
-            c["processed"] += 1
-            if error is not None:
-                c["errors"] += 1
-            elif outcome == "refused":
-                c["refused"] += 1
-            else:
-                c["passed"] += 1
-
-    if start_idx <= 1:
-        try:
-            rows = get_unculled_discoveries()
-            with _ferry_lock:
-                _ferry_state["phase"] = "cull"
-                _ferry_state["cull"]["limit"] = len(rows)
-            cull_batch(rows, profile, on_result=on_cull)
-        except Exception as e:  # noqa: BLE001
-            _ferry_fail(f"cull: {type(e).__name__}: {e}")
-            return
-
-    # ── enrich ──
-    def on_enrich(result: dict[str, Any]) -> None:
-        tier = result.get("tier")
-        with _ferry_lock:
-            en = _ferry_state["enrich"]
-            en["processed"] += 1
-            if tier == "closed":
-                en["closed"] += 1
-            elif tier == "failed" or result.get("error"):
-                en["failed"] += 1
-            else:
-                en["recovered"] += 1
-                if tier == "ai_fallback":
-                    en["paid"] += 1
-
-    if start_idx <= 2:
-        try:
-            targets = get_enrichable_discoveries()
-            with _ferry_lock:
-                _ferry_state["phase"] = "enrich"
-                _ferry_state["enrich"]["limit"] = len(targets)
-            enrich_batch(include_failed=True, profile=profile, on_progress=on_enrich)
-        except Exception as e:  # noqa: BLE001
-            _ferry_fail(f"enrich: {type(e).__name__}: {e}")
-            return
-
-    # ── pause at the judge gate ──
-    try:
-        n = _count_judgeable()
-        estimates = _ferry_judge_estimates(n)
-    except Exception as e:  # noqa: BLE001
-        _ferry_fail(f"judge count failed: {type(e).__name__}: {e}")
-        return
-
+            estimates = _ferry_judge_estimates(_count_judgeable())
+        except Exception:  # noqa: BLE001 - an estimate is never worth an error
+            estimates = {}
     with _ferry_lock:
         _ferry_state.update(estimates)
-        _ferry_state["phase"] = "awaiting_judge" if n > 0 else "done"
+        if phase == "awaiting_judge" and estimates.get("judgeable_count") == 0:
+            _ferry_state["phase"] = "done"
         _ferry_state["running"] = False
-        _ferry_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+        _ferry_state["finished_at"] = _ferry_state.get("finished_at") or datetime.now(
+            timezone.utc
+        ).isoformat()
+
+
+def _crossing_monitor(proc: Any, status_path: Path) -> None:
+    """Follow the child: absorb its status until it exits, then settle."""
+    global _crossing_proc
+    try:
+        while True:
+            rc = proc.poll()
+            _absorb_crossing_status(status_path)
+            if rc is not None:
+                break
+            time.sleep(_CROSSING_POLL_SECS)
+        _absorb_crossing_status(status_path)
+        _finish_crossing(rc)
+    except Exception as e:  # noqa: BLE001
+        _ferry_fail(f"crossing monitor: {type(e).__name__}: {e}")
+    finally:
+        _crossing_proc = None
+
+
+class _PidWatch:
+    """Popen stand-in for a crossing the dashboard did not launch itself
+    (it was restarted underneath a running child). poll() can only say
+    alive or gone; the exit code is unknown."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        from charon.crossing import pid_alive
+
+        if self.returncode is None and not pid_alive(self.pid):
+            self.returncode = 0
+        return self.returncode
+
+
+def _restore_crossing_state() -> None:
+    """On dashboard start, pick the last crossing back up from its status file.
+
+    A parked judge gate survives a restart this way (it used to be
+    forgotten). A crossing still running under a live pid is adopted and
+    watched; one whose pid is gone but never finished is reported as died.
+    """
+    global _crossing_proc
+    from charon.crossing import pid_alive, read_status
+
+    status_path = _crossing_status_path()
+    doc = read_status(status_path)
+    if doc is None:
+        return
+    with _ferry_lock:
+        if _ferry_state["running"]:
+            return
+        _ferry_state.clear()
+        _ferry_state.update(_fresh_ferry_state())
+        _ferry_state["run_id"] = doc.get("run_id")
+        _ferry_state["started_at"] = doc.get("started_at")
+        _ferry_state["finished_at"] = doc.get("finished_at")
+    _absorb_crossing_status(status_path)
+    if doc.get("running"):
+        pid = doc.get("pid")
+        if isinstance(pid, int) and pid_alive(pid):
+            with _ferry_lock:
+                _ferry_state["running"] = True
+            watch = _PidWatch(pid)
+            _crossing_proc = watch
+            threading.Thread(
+                target=_crossing_monitor, args=(watch, status_path), daemon=True
+            ).start()
+        else:
+            _finish_crossing(None)
+        return
+    _finish_crossing(0)
 
 
 def _ferry_judge_worker(limit: int | None = None) -> None:
@@ -1706,8 +1765,11 @@ def _ferry_judge_worker(limit: int | None = None) -> None:
 def _start_ferry(start_stage: str = "gather") -> dict[str, Any]:
     """Launch the crossing, optionally skipping straight to a later stage.
 
-    A new ferry supersedes any pending judge gate.
+    A new ferry supersedes any pending judge gate. Stages before the gate
+    run in a child process (see charon.crossing); "judge" just re-derives
+    the gate from the database, which is instant and stays in-process.
     """
+    global _crossing_proc
     if start_stage not in _FERRY_STAGES:
         raise DashboardError(f"Unknown ferry stage: {start_stage!r}")
     busy = _pipeline_busy()
@@ -1715,13 +1777,46 @@ def _start_ferry(start_stage: str = "gather") -> dict[str, Any]:
         raise DashboardError("The ferry is already crossing.")
     if busy:
         raise DashboardError(f"A {busy} job is already running — wait for it.")
+
+    run_id = uuid.uuid4().hex
+    now = datetime.now(timezone.utc).isoformat()
     with _ferry_lock:
         _ferry_state.clear()
         _ferry_state.update(_fresh_ferry_state())
-        _ferry_state["running"] = True
+        _ferry_state["run_id"] = run_id
         _ferry_state["phase"] = start_stage
-        _ferry_state["started_at"] = datetime.now(timezone.utc).isoformat()
-    threading.Thread(target=_ferry_worker, args=(start_stage,), daemon=True).start()
+        _ferry_state["started_at"] = now
+
+    if start_stage == "judge":
+        # No stage work: count the gate and park (or finish) right away.
+        try:
+            n = _count_judgeable()
+            estimates = _ferry_judge_estimates(n)
+        except Exception as e:  # noqa: BLE001
+            _ferry_fail(f"judge count failed: {type(e).__name__}: {e}")
+            return _ferry_status_snapshot()
+        with _ferry_lock:
+            _ferry_state.update(estimates)
+            _ferry_state["phase"] = "awaiting_judge" if n > 0 else "done"
+            _ferry_state["running"] = False
+            _ferry_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+        return _ferry_status_snapshot()
+
+    status_path = _crossing_status_path()
+    try:
+        # Clear the previous run's file so a stale "awaiting_judge" is never
+        # read as this run's result before the child writes its first line.
+        if status_path.exists():
+            status_path.unlink()
+        proc = _spawn_crossing(start_stage, status_path, run_id)
+    except Exception as e:  # noqa: BLE001
+        _ferry_fail(f"could not launch the crossing: {type(e).__name__}: {e}")
+        return _ferry_status_snapshot()
+
+    with _ferry_lock:
+        _ferry_state["running"] = True
+    _crossing_proc = proc
+    threading.Thread(target=_crossing_monitor, args=(proc, status_path), daemon=True).start()
     return _ferry_status_snapshot()
 
 
@@ -3413,6 +3508,10 @@ def start_server(
 
     httpd = ThreadingHTTPServer((LOOPBACK, port), _Handler)
     url = f"http://{LOOPBACK}:{port}/"
+    try:
+        _restore_crossing_state()
+    except Exception:  # noqa: BLE001 - a bad status file must not stop the dashboard
+        pass
 
     if open_browser:
         # Give the server a moment to come up before launching the browser

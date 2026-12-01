@@ -6,12 +6,24 @@ All notable changes to Charon are tracked here. Format follows [Keep a Changelog
 
 ### Added
 
+- `charon crossing` runs harvest, cull and enrich as its own process
+  and stops at the judge gate. The dashboard's "Begin the crossing"
+  and the stage links now launch it as a child process and follow a
+  small JSON status file (`crossing.json`, next to the database; log
+  in `crossing.log`). A memory-cap kill now takes the crossing, not the
+  dashboard, and the page says which stage died and where to resume.
+  The crossing's memory is returned when the child exits. A parked
+  judge gate survives a dashboard restart. The judge leg is unchanged
+  and still runs in-process.
 - LinkedIn and GitHub buttons in the dashboard sidebar. A click copies
   the URL for pasting into application forms. Set them in a new
   `links` block in `profile.yaml` (https only).
 
 ### Changed
 
+- The harvest skips employers on the profile's `blocked_employers`
+  list instead of fetching their boards and leaving the cull to refuse
+  every posting. `charon gather --list` names the skipped boards.
 - Charon's Pulse: Gathered and Judged are dim number-only rows, and
   the bars scale to Ready onward, so the small stages are readable.
   A share over 100% (Applied can outnumber Ready) is no longer shown.

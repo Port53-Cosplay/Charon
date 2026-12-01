@@ -3257,6 +3257,54 @@ def pull_db_cmd(dry_run: bool, yes: bool) -> None:
     print_success(f"Pulled live DB to {result['local_db_path']}")
 
 
+@cli.command("crossing")
+@click.option(
+    "--from", "start_stage",
+    type=click.Choice(["gather", "cull", "enrich"]),
+    default="gather", show_default=True,
+    help="Skip the earlier stages and start here.",
+)
+@click.option(
+    "--status-file", type=click.Path(dir_okay=False), default=None,
+    help="Where progress is written as JSON (default: next to the database).",
+)
+@click.option("--run-id", default=None, hidden=True)
+def crossing_cmd(start_stage: str, status_file: str | None, run_id: str | None) -> None:
+    """Run the crossing: harvest, cull, enrich, then stop at the judge gate.
+
+    The dashboard's "Begin the crossing" runs exactly this, as its own
+    process. Progress goes to a small JSON file the dashboard watches.
+    """
+    from pathlib import Path
+
+    from charon.crossing import StatusWriter, default_status_path, fresh_state, run_crossing
+
+    path = Path(status_file).expanduser().resolve() if status_file else default_status_path()
+    writer = StatusWriter(path, fresh_state(start_stage, run_id))
+    writer.flush()
+    print_info(f"Crossing from {start_stage}. Progress: {path}")
+
+    state = run_crossing(start_stage, writer)
+
+    if state["phase"] == "error":
+        print_error(state["error"] or "The crossing ran aground.")
+        sys.exit(1)
+    g, cu, en = state["gather"], state["cull"], state["enrich"]
+    print_info(
+        f"Harvest: {g['total_new']} new, {g['total_dupes']} known, {g['total_errors']} errors "
+        f"across {g['completed_employers']} employers."
+    )
+    print_info(f"Cull: {cu['passed']} passed, {cu['refused']} refused, {cu['errors']} errors.")
+    print_info(
+        f"Enrich: {en['recovered']} recovered ({en['paid']} paid), "
+        f"{en['closed']} closed, {en['failed']} failed."
+    )
+    if state["phase"] == "awaiting_judge":
+        print_success(f"{state['judgeable_count']} waiting at the judge gate.")
+    else:
+        print_success("Nothing left for the judge.")
+
+
 @cli.command("manifest")
 @click.option("--port", type=int, default=None, help="Custom port (default 7777).")
 @click.option("--no-open", is_flag=True, help="Don't auto-open the browser.")
