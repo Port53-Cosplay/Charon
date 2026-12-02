@@ -309,6 +309,8 @@
     .tabs .nav-action:hover { color: var(--plum); background: var(--lilac-soft); }
     .tabs .nav-action[hidden] { display: none; }
     .tabs .nav-action[disabled] { opacity: 0.6; cursor: wait; }
+    .tabs .nav-action.cooldown[disabled] { opacity: 0.5; cursor: not-allowed; }
+    .strip-btn.cooldown[disabled] { opacity: 0.5; cursor: not-allowed; }
     .tabs .nav-action .nav-action-label { flex: 1 1 auto; }
     .tabs .nav-action .nav-action-count {
       display: inline-block;
@@ -2706,7 +2708,14 @@
         ready.hidden = true;
       }
       // Crossing row — always shown; harvest is always available.
-      let ctext = s.last_gather ? `Last harvest ${fmtAgo(s.last_gather)}` : "No harvest yet";
+      const lastH = s.last_harvest_at || s.last_gather;
+      let ctext = lastH ? `Last harvest ${fmtAgo(lastH)}` : "No harvest yet";
+      if (s.harvest_blocked && s.harvest_next_at) {
+        const next = new Date(s.harvest_next_at);
+        if (!isNaN(next.getTime())) {
+          ctext += ` · next opens ${next.toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })}`;
+        }
+      }
       const bits = [];
       if (s.cullable > 0) bits.push(`${s.cullable} to process`);
       if (s.awaiting_enrich > 0) bits.push(`${s.awaiting_enrich} stuck`);
@@ -2741,6 +2750,42 @@
       startFerry("judge");
     }
 
+    // Harvest cooldown: the server refuses a fresh harvest inside 24h of the
+    // last one (POST /api/ferry without force). The button greys out to match,
+    // with the reason in its tooltip. The stage links (to cull / to enrich)
+    // are never held back.
+    let harvestGuard = { blocked: false, age_hours: null, next_at: null };
+
+    function harvestGuardTitle() {
+      const next = harvestGuard.next_at ? new Date(harvestGuard.next_at) : null;
+      const when = next && !isNaN(next.getTime())
+        ? next.toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })
+        : "later";
+      const ah = harvestGuard.age_hours;
+      const age = ah == null ? "recently" : (ah < 1 ? `${Math.round(ah * 60)} min ago` : `${Math.round(ah)}h ago`);
+      return `Harvested ${age}. The harvest runs once a day; the next one opens ${when}. The "to cull" and "to enrich" links still work.`;
+    }
+
+    function applyHarvestGuard() {
+      const btn = document.getElementById("ferry-btn");
+      const strip = document.getElementById("action-harvest");
+      const blocked = !!harvestGuard.blocked && !ferryState.running;
+      for (const el of [btn, strip]) {
+        if (!el) continue;
+        el.classList.toggle("cooldown", blocked);
+        if (blocked) {
+          el.disabled = true;
+          el.title = harvestGuardTitle();
+        } else if (el.classList.contains("cooldown") || el.dataset.cooldownHeld === "1") {
+          el.disabled = false;
+          el.title = el === btn
+            ? "Begin the crossing: harvest fresh postings, then cull, enrich, and stop for one confirm before the paid judge. Always starts with a fresh harvest."
+            : "";
+        }
+        el.dataset.cooldownHeld = blocked ? "1" : "0";
+      }
+    }
+
     async function loadStats() {
       try {
         const r = await fetch("/api/stats");
@@ -2748,6 +2793,12 @@
         const data = await r.json();
         const s = data.stats || {};
         lastJudgeable = s.judgeable || 0;
+        harvestGuard = {
+          blocked: !!s.harvest_blocked,
+          age_hours: s.harvest_age_hours,
+          next_at: s.harvest_next_at,
+        };
+        applyHarvestGuard();
         setStat("stat-gathered", s.gathered);
         setStat("stat-culled", s.culled);
         setStat("stat-judged", (s.judged_sonnet != null) ? s.judged_sonnet : s.judged);
@@ -3878,6 +3929,7 @@
         navLabel.textContent = "⛵ Begin the crossing";
         btn.title = "Begin the crossing: harvest fresh postings, then cull, enrich, and stop for one confirm before the paid judge. Always starts with a fresh harvest.";
         navPill.hidden = true;
+        applyHarvestGuard();
       }
       // The gate button is driven separately, off the DB-backed judgeable
       // count in loadStats() -> updateGateButton() — not the in-memory ferry
@@ -3931,6 +3983,7 @@
         }
         document.getElementById("ferry-progress").hidden = true;
         document.getElementById("ferry-btn").disabled = false;
+        loadStats();  // refreshes the harvest cooldown and re-greys the button if needed
         if (state.phase === "awaiting_judge") {
           showFerryBanner(state);
           const j = state.judge || {};

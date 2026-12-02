@@ -705,6 +705,9 @@ def _stats(include_charts: bool = False) -> dict[str, Any]:
         cullable = cur.fetchone()[0]
         cur.execute("SELECT MAX(discovered_at) FROM discoveries")
         last_gather = cur.fetchone()[0]
+        cur.execute("SELECT MAX(last_seen_at) FROM discoveries")
+        last_seen = cur.fetchone()[0]
+        cooldown = _harvest_cooldown(max(filter(None, (last_gather, last_seen)), default=None))
         cur.execute("SELECT COUNT(*) FROM discoveries WHERE screened_status = 'ready'")
         ready = cur.fetchone()[0]
         cur.execute("SELECT COUNT(*) FROM discoveries WHERE screened_status = 'rejected'")
@@ -754,6 +757,12 @@ def _stats(include_charts: bool = False) -> dict[str, Any]:
         "awaiting_enrich": awaiting_enrich,
         "cullable": cullable,
         "last_gather": last_gather,
+        # The harvest runs once a day. "Last harvest" is the newest row seen
+        # (last_seen_at moves on every harvest, discovered_at only on new rows).
+        "last_harvest_at": cooldown["last_harvest_at"],
+        "harvest_age_hours": cooldown["age_hours"],
+        "harvest_blocked": cooldown["blocked"],
+        "harvest_next_at": cooldown["next_at"],
         "ready": ready,
         "refused": refused,
         "expired": expired,
@@ -1413,6 +1422,52 @@ def _fresh_ferry_state() -> dict[str, Any]:
 
 _ferry_state: dict[str, Any] = _fresh_ferry_state()
 
+# A harvest walks ~1,100 boards and is the heavy stage. Once a day is plenty,
+# and a second click inside that window was usually an accident.
+HARVEST_COOLDOWN_HOURS = 24
+
+
+def _last_harvest_at() -> str | None:
+    """ISO timestamp of the last harvest: the newest discovered_at or
+    last_seen_at across all rows (last_seen_at moves on every harvest, even
+    one that found nothing new)."""
+    from charon.db import get_connection
+
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT MAX(discovered_at), MAX(last_seen_at) FROM discoveries"
+        ).fetchone()
+    finally:
+        conn.close()
+    stamps = [x for x in (row[0], row[1]) if x]
+    return max(stamps) if stamps else None
+
+
+def _harvest_cooldown(last: str | None, now: datetime | None = None) -> dict[str, Any]:
+    """Is a fresh harvest allowed yet? `last` is an ISO timestamp or None."""
+    now = now or datetime.now(timezone.utc)
+    out: dict[str, Any] = {
+        "last_harvest_at": last,
+        "age_hours": None,
+        "blocked": False,
+        "next_at": None,
+    }
+    if not last:
+        return out
+    try:
+        then = datetime.fromisoformat(last)
+    except (TypeError, ValueError):
+        return out
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    age = (now - then).total_seconds() / 3600.0
+    out["age_hours"] = round(age, 1)
+    if age < HARVEST_COOLDOWN_HOURS:
+        out["blocked"] = True
+        out["next_at"] = (then + timedelta(hours=HARVEST_COOLDOWN_HOURS)).isoformat()
+    return out
+
 
 def _ferry_status_snapshot() -> dict[str, Any]:
     with _ferry_lock:
@@ -1427,7 +1482,12 @@ def _pipeline_busy() -> str | None:
 
     Checked before starting a ferry (either leg). Single-user dashboard:
     the check-then-start gap is a benign race, not worth a global lock.
+    A crossing launched outside the dashboard counts too.
     """
+    try:
+        _adopt_foreign_crossing()
+    except Exception:  # noqa: BLE001 - a bad status file must not block the pipeline
+        pass
     for name, lock, state in (
         ("ferry", _ferry_lock, _ferry_state),
         ("gather", _gather_lock, _gather_state),
@@ -1673,6 +1733,40 @@ class _PidWatch:
         return self.returncode
 
 
+def _adopt_foreign_crossing() -> bool:
+    """If a crossing this dashboard did not launch is running (the nightly
+    timer, or `charon crossing` by hand), follow it as if it were ours, so
+    the page shows it and nobody starts a second one on top. Returns True
+    when something was adopted."""
+    global _crossing_proc
+    from charon.crossing import pid_alive, read_status
+
+    with _ferry_lock:
+        if _ferry_state["running"]:
+            return False
+        own = _ferry_state.get("run_id")
+    status_path = _crossing_status_path()
+    doc = read_status(status_path)
+    if not doc or not doc.get("running") or doc.get("run_id") == own:
+        return False
+    pid = doc.get("pid")
+    if not isinstance(pid, int) or not pid_alive(pid):
+        return False
+    with _ferry_lock:
+        if _ferry_state["running"]:
+            return False
+        _ferry_state.clear()
+        _ferry_state.update(_fresh_ferry_state())
+        _ferry_state["run_id"] = doc.get("run_id")
+        _ferry_state["started_at"] = doc.get("started_at")
+        _ferry_state["running"] = True
+    _absorb_crossing_status(status_path)
+    watch = _PidWatch(pid)
+    _crossing_proc = watch
+    threading.Thread(target=_crossing_monitor, args=(watch, status_path), daemon=True).start()
+    return True
+
+
 def _restore_crossing_state() -> None:
     """On dashboard start, pick the last crossing back up from its status file.
 
@@ -1762,16 +1856,29 @@ def _ferry_judge_worker(limit: int | None = None) -> None:
             _ferry_state["finished_at"] = datetime.now(timezone.utc).isoformat()
 
 
-def _start_ferry(start_stage: str = "gather") -> dict[str, Any]:
+def _start_ferry(start_stage: str = "gather", *, force: bool = False) -> dict[str, Any]:
     """Launch the crossing, optionally skipping straight to a later stage.
 
     A new ferry supersedes any pending judge gate. Stages before the gate
     run in a child process (see charon.crossing); "judge" just re-derives
     the gate from the database, which is instant and stays in-process.
+
+    A fresh harvest is refused inside HARVEST_COOLDOWN_HOURS of the last
+    one unless `force` is set; the later stages are never rate-limited.
     """
     global _crossing_proc
     if start_stage not in _FERRY_STAGES:
         raise DashboardError(f"Unknown ferry stage: {start_stage!r}")
+    if start_stage == "gather" and not force:
+        cd = _harvest_cooldown(_last_harvest_at())
+        if cd["blocked"]:
+            age = cd["age_hours"] or 0.0
+            ago = f"{round(age * 60)} min" if age < 1 else f"{age:g}h"
+            raise DashboardError(
+                f"Harvested {ago} ago. The harvest runs once a day; "
+                f"the next one is allowed at {cd['next_at'][:16].replace('T', ' ')} UTC. "
+                "The 'to cull' and 'to enrich' links still work now."
+            )
     busy = _pipeline_busy()
     if busy == "ferry":
         raise DashboardError("The ferry is already crossing.")
@@ -2887,6 +2994,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._serve_json({"status": _enrich_status_snapshot()})
             return
         if path == "/api/ferry/status":
+            try:
+                _adopt_foreign_crossing()
+            except Exception:  # noqa: BLE001
+                pass
             self._serve_json({"status": _ferry_status_snapshot()})
             return
         if path == "/api/env":
@@ -3171,7 +3282,7 @@ class _Handler(BaseHTTPRequestHandler):
                     from_stage = body.get("from") or "gather"
                     if not isinstance(from_stage, str):
                         from_stage = "gather"
-                    snap = _start_ferry(from_stage)
+                    snap = _start_ferry(from_stage, force=bool(body.get("force")))
             except DashboardError as e:
                 self._serve_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
                 return

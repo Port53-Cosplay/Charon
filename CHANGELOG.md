@@ -6,6 +6,15 @@ All notable changes to Charon are tracked here. Format follows [Keep a Changelog
 
 ### Added
 
+- The harvest runs once a day. Inside 24 hours of the last one, "Begin
+  the crossing" is greyed out with the reopening time in its tooltip,
+  and `POST /api/ferry` refuses a fresh harvest (`{"force": true}`
+  overrides). The "to cull" and "to enrich" links are never held.
+  `/api/stats` gains `last_harvest_at`, `harvest_age_hours`,
+  `harvest_blocked` and `harvest_next_at`.
+- A crossing started outside the dashboard (a timer, or `charon
+  crossing` by hand) is picked up by the page while it runs and blocks
+  a second one from starting on top of it.
 - `charon crossing` runs harvest, cull and enrich as its own process
   and stops at the judge gate. The dashboard's "Begin the crossing"
   and the stage links now launch it as a child process and follow a
